@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>BTL-TTNT-TÌM ĐƯỜNG ĐI TỐI ƯU VỚI A*</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <style>
+    html, body { height: 100%; margin: 0; background: #0b0b0e; color: #e6e6e6; }
+    #map { height: 100%; width: 100%; background: #0b0b0e; }
+  </style>
+  <!-- Trang tối giản: chỉ hiển thị bản đồ OSM bằng Leaflet -->
+</head>
+<body>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script>
+    const map = L.map('map').setView([21.0278, 105.8342], 13);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors, &copy; CARTO'
+    }).addTo(map);
+
+    // State
+    let nodebatdau = null;
+    let nodekethuc = null;
+    let vung = null; // vùng chọn màu xanh
+    let roadGraph = { nodes: new Map(), adj: new Map() }; // id -> {lat, lon}, adj -> id -> Array<{to, w}>
+    let currentBBox = null;
+    const START_SNAP_MAX_METERS = 150; // 0.15 km
+    let selectionRadiusMeters = 4000; // mặc định 4km
+    let routeLine = null;
+
+    // Utils chuyển tọa độ thành String key -> làm id dễ lưu vào map
+    function toKey(lat, lon) {
+      return lat.toFixed(7) + ',' + lon.toFixed(7);
+    }
+// heuritic // tính đường chim bay giữa 2 node ở ds lưới 
+    function haversineMeters(aLat, aLon, bLat, bLon) {
+      const R = 6371000;
+      const dLat = (bLat - aLat) * Math.PI / 180;
+      const dLon = (bLon - aLon) * Math.PI / 180;
+      const s1 = Math.sin(dLat / 2);
+      const s2 = Math.sin(dLon / 2);
+      const aa = s1 * s1 + Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * s2 * s2;
+      const c = 2 * Math.atan2(Math.sqrt(aa), Math.sqrt(1 - aa));
+      return R * c;
+    }
+// check xem điểm có nằm trong vùng chọn không
+    function pointWithinCircle(latlng, centerLatLng, radiusMeters) {
+      return haversineMeters(latlng.lat, latlng.lng, centerLatLng.lat, centerLatLng.lng) <= radiusMeters;
+    }
+
+    // Overpass helpers
+    function bboxFromCircle(center, radiusMeters) {
+      const dLat = (radiusMeters / 111320);
+      const dLon = (radiusMeters / (111320 * Math.cos(center.lat * Math.PI / 180)));
+      return {
+        south: center.lat - dLat,
+        west: center.lng - dLon,
+        north: center.lat + dLat,
+        east: center.lng + dLon
+      };
+    }
+// chưa biết mục đích 
+    function bboxToOverpass(b) {
+      return `${b.south},${b.west},${b.north},${b.east}`;
+    }
+
+    async function loadRoadGraphForBBox(bbox) {
+      const url = 'https://overpass-api.de/api/interpreter';
+      const query = `[
+        out:json][timeout:25];
+        (
+          way["highway"]["highway"!~"^(footway|steps|pedestrian|track|path)$"](${bboxToOverpass(bbox)});
+        );
+        (._;>;);
+        out body;
+      `;
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: new URLSearchParams({ data: query })
+      });
+      const data = await resp.json();
+      buildGraphFromOverpass(data);
+      currentBBox = bbox;
+    }
+
+
+    // dựng đồ thị lưới 
+    function buildGraphFromOverpass(data) {
+      const nodes = new Map(); // id -> {lat, lon}
+      const adj = new Map(); // id -> Array<{to, w}>
+      for (const el of data.elements) {
+        if (el.type === 'node') {
+          nodes.set(el.id, { lat: el.lat, lon: el.lon });
+          if (!adj.has(el.id)) adj.set(el.id, []);
+        }
+      }
+      for (const el of data.elements) {
+        if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length > 1) {
+          for (let i = 0; i < el.nodes.length - 1; i++) {
+            const a = el.nodes[i];
+            const b = el.nodes[i + 1];
+            const na = nodes.get(a);
+            const nb = nodes.get(b);
+            if (!na || !nb) continue;
+            const w = haversineMeters(na.lat, na.lon, nb.lat, nb.lon);
+            adj.get(a).push({ to: b, w });
+            adj.get(b).push({ to: a, w }); // coi như hai chiều cho tuyến đường cơ bản
+          }
+        }
+      }
+      roadGraph = { nodes, adj };
+    }
+// tìm node gần nhất 
+    function nearestNode(lat, lon) {
+      let bestId = null;
+      let bestDist = Infinity;
+      for (const [id, p] of roadGraph.nodes.entries()) {
+        const d = haversineMeters(lat, lon, p.lat, p.lon);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = id;
+        }
+      }
+      return bestId ? { id: bestId, dist: bestDist } : null;
+    }
+
+    // thuật toán A*
+    function aStarPath(startId, endId) {
+      const openSet = new Set([startId]);
+      const cameFrom = new Map(); // lưu đường đi ngược lại
+      const gScore = new Map([[startId, 0]]);
+      const fScore = new Map([[startId, heuristic(startId, endId)]]);
+
+      function heuristic(aId, bId) {
+        const a = roadGraph.nodes.get(aId);
+        const b = roadGraph.nodes.get(bId);
+        return haversineMeters(a.lat, a.lon, b.lat, b.lon);
+      }
+// lặp cho đến khi không còn node nào trong openSet
+      while (openSet.size) {
+        let current = null;
+        let bestF = Infinity;
+        for (const id of openSet) {
+          const f = fScore.get(id) ?? Infinity;
+          if (f < bestF) { bestF = f; current = id; }
+        }
+        // nếu đến đích
+        if (current === endId) return reconstruct(cameFrom, current);
+        openSet.delete(current);
+        //f(n)=g(n)+h(n)
+        const neighbors = roadGraph.adj.get(current) || [];
+        for (const { to, w } of neighbors) {
+          const tentativeG = (gScore.get(current) ?? Infinity) + w;
+          // nếu đường đi tốt hơn
+          if (tentativeG < (gScore.get(to) ?? Infinity)) {
+            cameFrom.set(to, current);
+            gScore.set(to, tentativeG);
+            fScore.set(to, tentativeG + heuristic(to, endId));
+            openSet.add(to);
+          }
+        }
+      }
+      return null;
+    }
+//Lần ngược lại từ end -> start để lấy danh sách node
+    function reconstruct(cameFrom, current) {
+      const total = [current];
+      while (cameFrom.has(current)) {
+        current = cameFrom.get(current);
+        total.push(current);
+      }
+      total.reverse();
+      return total;
+    }
+
+    function drawRoute(nodeIds) {
+      const latlngs = nodeIds.map(id => {
+        const p = roadGraph.nodes.get(id);
+        return [p.lat, p.lon];
+      });
+      if (routeLine) routeLine.remove();
+      routeLine = L.polyline(latlngs, { color: '#4dd2ff', weight: 4 }).addTo(map);
+      map.fitBounds(routeLine.getBounds(), { padding: [20, 20] });
+    }
+
+    // Interaction
+    map.on('click', async (e) => {
+      // Left-click: chấm điểm bắt đầu
+      const { lat, lng } = e.latlng;
+      // Tải dữ liệu đường trong bbox quanh điểm click nếu cần
+      const bbox = bboxFromCircle({ lat, lng }, Math.max(selectionRadiusMeters, 1000));
+      const needLoad = !currentBBox || lat < currentBBox.south || lat > currentBBox.north || lng < currentBBox.west || lng > currentBBox.east;
+      if (needLoad) {
+        try { await loadRoadGraphForBBox(bbox); } catch (err) { console.error(err); }
+      }
+
+      const nearest = nearestNode(lat, lng);
+      if (!nearest || nearest.dist > START_SNAP_MAX_METERS) {
+        alert('Không tìm được node đường bộ trong bán kính 0.15km cho điểm bắt đầu. Phóng to hoặc chọn vị trí khác.');
+        return;
+      }
+      const p = roadGraph.nodes.get(nearest.id);
+      if (nodebatdau) nodebatdau.remove();
+      nodebatdau = L.marker([p.lat, p.lon], { draggable: false }).addTo(map).bindTooltip('Start').openTooltip();
+
+      // Vẽ vòng tròn bán kính để chọn điểm kết thúc
+      if (vung) vung.remove();
+      vung = L.circle([p.lat, p.lon], {
+        radius: selectionRadiusMeters,
+        color: '#2bc48a',
+        fillColor: '#2bc48a',
+        fillOpacity: 0.15,
+        weight: 2
+      }).addTo(map);
+    });
+
+    map.on('contextmenu', async (e) => {
+      // Right-click: chấm điểm kết thúc, chỉ trong vùng xanh
+      if (!vung || !nodebatdau) return;
+      if (!pointWithinCircle(e.latlng, vung.getLatLng(), vung.getRadius())) {
+        alert('Điểm kết thúc phải nằm trong vùng bán kính xanh.');
+        return;
+      }
+
+      const { lat, lng } = e.latlng;
+      // đảm bảo có dữ liệu đường
+      const bbox = bboxFromCircle(vung.getLatLng(), vung.getRadius());
+      const needLoad = !currentBBox || bbox.south < currentBBox.south || bbox.north > currentBBox.north || bbox.west < currentBBox.west || bbox.east > currentBBox.east;
+      if (needLoad) {
+        try { await loadRoadGraphForBBox(bbox); } catch (err) { console.error(err); }
+      }
+
+      const nearest = nearestNode(lat, lng);
+      if (!nearest) {
+        alert('Không tìm được node đường bộ gần điểm kết thúc.');
+        return;
+      }
+      const p = roadGraph.nodes.get(nearest.id);
+      if (nodekethuc) nodekethuc.remove();
+      nodekethuc = L.marker([p.lat, p.lon], { draggable: false }).addTo(map).bindTooltip('End').openTooltip();
+
+      // Chạy A*
+      const startId = nearestNode(nodebatdau.getLatLng().lat, nodebatdau.getLatLng().lng).id;
+      const endId = nearest.id;
+      const path = aStarPath(startId, endId);
+      if (!path) {
+        alert('Không tìm được đường đi tối ưu với dữ liệu hiện tại.');
+        return;
+      }
+      drawRoute(path);
+    });
+
+    // Geolocation để lấy vị trí người dùng (nếu cho phép)
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition((pos) => {
+        const { latitude, longitude } = pos.coords;
+        map.setView([latitude, longitude], 15);
+      }, () => {}, { enableHighAccuracy: true, maximumAge: 30000, timeout: 10000 });
+    }
+  </script>
+</body>
+</html>
+
+

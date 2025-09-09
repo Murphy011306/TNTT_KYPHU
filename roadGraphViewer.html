@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <title>Road Graph Viewer - Xem cấu trúc đồ thị đường bộ</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+  <style>
+    html, body { height: 100%; margin: 0; background: #0b0b0e; color: #e6e6e6; font-family: 'Courier New', monospace; }
+    #map { height: 60%; width: 100%; background: #0b0b0e; }
+    #info { height: 40%; overflow-y: auto; padding: 10px; background: #1a1a1a; border-top: 2px solid #333; }
+    .node-info { margin: 5px 0; padding: 5px; background: #2a2a2a; border-radius: 3px; }
+    .edge-info { margin: 3px 0; padding: 3px; background: #3a3a3a; border-radius: 3px; font-size: 12px; }
+    .stats { background: #4a4a4a; padding: 10px; margin: 10px 0; border-radius: 5px; }
+    button { background: #2bc48a; color: white; border: none; padding: 8px 16px; margin: 5px; border-radius: 4px; cursor: pointer; }
+    button:hover { background: #1ea86a; }
+    .highlight { background: #4dd2ff !important; color: #000 !important; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div id="info">
+    <div class="stats">
+      <h3>📊 Thống kê đồ thị đường bộ</h3>
+      <div id="stats">Chưa có dữ liệu. Click vào bản đồ để tải dữ liệu đường bộ.</div>
+    </div>
+    <div>
+      <button onclick="showAllNodes()">Hiển thị tất cả nodes</button>
+      <button onclick="showAllEdges()">Hiển thị tất cả edges</button>
+      <button onclick="clearInfo()">Xóa thông tin</button>
+      <button onclick="exportGraph()">Xuất dữ liệu JSON</button>
+    </div>
+    <div id="details"></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+  <script>
+    const map = L.map('map').setView([21.0278, 105.8342], 13);
+    L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+      maxZoom: 19,
+      attribution: '&copy; OpenStreetMap contributors, &copy; CARTO'
+    }).addTo(map);
+
+    // Đồ thị đường bộ - giống như trong file chính
+    let roadGraph = { nodes: new Map(), adj: new Map() };
+    let currentBBox = null;
+    let nodeMarkers = [];
+    let edgeLines = [];
+
+    // Utils - giống như trong file chính
+    function haversineMeters(aLat, aLon, bLat, bLon) {
+      const R = 6371000;
+      const dLat = (bLat - aLat) * Math.PI / 180;
+      const dLon = (bLon - aLon) * Math.PI / 180;
+      const s1 = Math.sin(dLat / 2);
+      const s2 = Math.sin(dLon / 2);
+      const aa = s1 * s1 + Math.cos(aLat * Math.PI / 180) * Math.cos(bLat * Math.PI / 180) * s2 * s2;
+      const c = 2 * Math.atan2(Math.sqrt(aa), Math.sqrt(1 - aa));
+      return R * c;
+    }
+
+    function bboxFromCircle(center, radiusMeters) {
+      const dLat = (radiusMeters / 111320);
+      const dLon = (radiusMeters / (111320 * Math.cos(center.lat * Math.PI / 180)));
+      return {
+        south: center.lat - dLat,
+        west: center.lng - dLon,
+        north: center.lat + dLat,
+        east: center.lng + dLon
+      };
+    }
+
+    function bboxToOverpass(b) {
+      return `${b.south},${b.west},${b.north},${b.east}`;
+    }
+
+    // Tải dữ liệu từ Overpass - giống như trong file chính
+    async function loadRoadGraphForBBox(bbox) {
+      const url = 'https://overpass-api.de/api/interpreter';
+      const query = `[
+        out:json][timeout:25];
+        (
+          way["highway"]["highway"!~"^(footway|steps|pedestrian|track|path)$"](${bboxToOverpass(bbox)});
+        );
+        (._;>;);
+        out body;
+      `;
+      
+      try {
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: new URLSearchParams({ data: query })
+        });
+        const data = await resp.json();
+        buildGraphFromOverpass(data);
+        currentBBox = bbox;
+        updateStats();
+        return true;
+      } catch (error) {
+        console.error('Lỗi tải dữ liệu Overpass:', error);
+        return false;
+      }
+    }
+
+    function buildGraphFromOverpass(data) {
+      const nodes = new Map();
+      const adj = new Map();
+      
+      // Thu thập tất cả nodes
+      for (const el of data.elements) {
+        if (el.type === 'node') {
+          nodes.set(el.id, { lat: el.lat, lon: el.lon });
+          if (!adj.has(el.id)) adj.set(el.id, []);
+        }
+      }
+      
+      // Tạo edges từ ways
+      for (const el of data.elements) {
+        if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length > 1) {
+          for (let i = 0; i < el.nodes.length - 1; i++) {
+            const a = el.nodes[i];
+            const b = el.nodes[i + 1];
+            const na = nodes.get(a);
+            const nb = nodes.get(b);
+            if (!na || !nb) continue;
+            
+            const w = haversineMeters(na.lat, na.lon, nb.lat, nb.lon);
+            adj.get(a).push({ to: b, w });
+            adj.get(b).push({ to: a, w });
+          }
+        }
+      }
+      
+      roadGraph = { nodes, adj };
+    }
+
+    // Cập nhật thống kê
+    function updateStats() {
+      const nodeCount = roadGraph.nodes.size;
+      const edgeCount = Array.from(roadGraph.adj.values()).reduce((sum, edges) => sum + edges.length, 0) / 2; // chia 2 vì 2 chiều
+      
+      document.getElementById('stats').innerHTML = `
+        <strong>📈 Số lượng nodes:</strong> ${nodeCount.toLocaleString()}<br>
+        <strong>🛣️ Số lượng edges:</strong> ${Math.round(edgeCount).toLocaleString()}<br>
+        <strong>📍 Vùng dữ liệu:</strong> ${currentBBox ? 
+          `[${currentBBox.south.toFixed(4)}, ${currentBBox.west.toFixed(4)}, ${currentBBox.north.toFixed(4)}, ${currentBBox.east.toFixed(4)}]` : 
+          'Chưa có'}<br>
+        <strong>💾 Dung lượng:</strong> ~${Math.round((nodeCount * 32 + edgeCount * 24) / 1024)} KB
+      `;
+    }
+
+    // Hiển thị tất cả nodes
+    function showAllNodes() {
+      clearMap();
+      const details = document.getElementById('details');
+      details.innerHTML = '<h3>🗺️ Tất cả nodes trong đồ thị:</h3>';
+      
+      let count = 0;
+      for (const [id, node] of roadGraph.nodes.entries()) {
+        if (count >= 100) { // Giới hạn hiển thị để tránh lag
+          details.innerHTML += `<div class="node-info">... và ${roadGraph.nodes.size - 100} nodes khác</div>`;
+          break;
+        }
+        
+        const marker = L.circleMarker([node.lat, node.lon], {
+          radius: 3,
+          color: '#4dd2ff',
+          fillColor: '#4dd2ff',
+          fillOpacity: 0.7
+        }).addTo(map);
+        
+        marker.bindTooltip(`Node ${id}<br>Lat: ${node.lat.toFixed(6)}<br>Lon: ${node.lon.toFixed(6)}`);
+        nodeMarkers.push(marker);
+        
+        const edges = roadGraph.adj.get(id) || [];
+        details.innerHTML += `
+          <div class="node-info">
+            <strong>Node ID:</strong> ${id}<br>
+            <strong>Tọa độ:</strong> [${node.lat.toFixed(6)}, ${node.lon.toFixed(6)}]<br>
+            <strong>Số cạnh kề:</strong> ${edges.length}<br>
+            <strong>Cạnh kề:</strong> ${edges.map(e => `${e.to} (${e.w.toFixed(1)}m)`).join(', ')}
+          </div>
+        `;
+        count++;
+      }
+    }
+
+    // Hiển thị tất cả edges
+    function showAllEdges() {
+      clearMap();
+      const details = document.getElementById('details');
+      details.innerHTML = '<h3>🛣️ Tất cả edges trong đồ thị:</h3>';
+      
+      const drawnEdges = new Set();
+      let count = 0;
+      
+      for (const [fromId, edges] of roadGraph.adj.entries()) {
+        for (const edge of edges) {
+          const edgeKey = `${Math.min(fromId, edge.to)},${Math.max(fromId, edge.to)}`;
+          if (drawnEdges.has(edgeKey) || count >= 200) continue; // Tránh vẽ trùng và giới hạn
+          
+          drawnEdges.add(edgeKey);
+          const fromNode = roadGraph.nodes.get(fromId);
+          const toNode = roadGraph.nodes.get(edge.to);
+          
+          if (fromNode && toNode) {
+            const line = L.polyline([[fromNode.lat, fromNode.lon], [toNode.lat, toNode.lon]], {
+              color: '#2bc48a',
+              weight: 2,
+              opacity: 0.7
+            }).addTo(map);
+            
+            line.bindTooltip(`Edge: ${fromId} → ${edge.to}<br>Khoảng cách: ${edge.w.toFixed(1)}m`);
+            edgeLines.push(line);
+            
+            details.innerHTML += `
+              <div class="edge-info">
+                <strong>Edge:</strong> ${fromId} → ${edge.to}<br>
+                <strong>Khoảng cách:</strong> ${edge.w.toFixed(1)}m<br>
+                <strong>Từ:</strong> [${fromNode.lat.toFixed(6)}, ${fromNode.lon.toFixed(6)}]<br>
+                <strong>Đến:</strong> [${toNode.lat.toFixed(6)}, ${toNode.lon.toFixed(6)}]
+              </div>
+            `;
+            count++;
+          }
+        }
+      }
+    }
+
+    // Xóa thông tin
+    function clearInfo() {
+      document.getElementById('details').innerHTML = '';
+      clearMap();
+    }
+
+    // Xóa markers và lines trên bản đồ
+    function clearMap() {
+      nodeMarkers.forEach(marker => map.removeLayer(marker));
+      edgeLines.forEach(line => map.removeLayer(line));
+      nodeMarkers = [];
+      edgeLines = [];
+    }
+
+    // Xuất dữ liệu JSON
+    function exportGraph() {
+      const exportData = {
+        nodes: Object.fromEntries(roadGraph.nodes),
+        adj: Object.fromEntries(roadGraph.adj),
+        stats: {
+          nodeCount: roadGraph.nodes.size,
+          edgeCount: Array.from(roadGraph.adj.values()).reduce((sum, edges) => sum + edges.length, 0) / 2,
+          bbox: currentBBox
+        }
+      };
+      
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'roadGraph.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    // Xử lý click trên bản đồ
+    map.on('click', async (e) => {
+      const { lat, lng } = e.latlng;
+      const bbox = bboxFromCircle({ lat, lng }, 1000); // Bán kính 1km
+      
+      document.getElementById('details').innerHTML = '<div class="node-info">⏳ Đang tải dữ liệu đường bộ từ Overpass API...</div>';
+      
+      const success = await loadRoadGraphForBBox(bbox);
+      if (success) {
+        document.getElementById('details').innerHTML = '<div class="node-info">✅ Đã tải xong dữ liệu! Sử dụng các nút bên trên để xem chi tiết.</div>';
+      } else {
+        document.getElementById('details').innerHTML = '<div class="node-info">❌ Lỗi tải dữ liệu. Thử lại hoặc chọn vị trí khác.</div>';
+      }
+    });
+
+    // Hiển thị thông tin ban đầu
+    document.getElementById('details').innerHTML = `
+      <div class="node-info">
+        <h3>🎯 Hướng dẫn sử dụng:</h3>
+        <p><strong>1.</strong> Click vào bản đồ để tải dữ liệu đường bộ từ OpenStreetMap</p>
+        <p><strong>2.</strong> Sử dụng các nút để xem chi tiết nodes và edges</p>
+        <p><strong>3.</strong> Xuất dữ liệu JSON để phân tích thêm</p>
+        <p><strong>4.</strong> Hover vào markers/lines để xem thông tin chi tiết</p>
+      </div>
+    `;
+  </script>
+</body>
+</html>
